@@ -1,0 +1,8 @@
+Debug/
+Release/
+XLSimpleEdit/
+x64/
+*.user
+.vs/
+*.obj
+
