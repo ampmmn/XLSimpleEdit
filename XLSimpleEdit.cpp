@@ -2,6 +2,7 @@
 #include "XLSimpleEdit.h"
 
 #include <oleauto.h>
+#include <richedit.h>
 #include <shellapi.h>
 #include <string>
 #include <vector>
@@ -542,7 +543,23 @@ namespace
 
             const HFONT font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
             SendMessageW(state->edit, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+            const bool useBizUdGothic = GetACP() == 932;
+            CHARFORMAT2W characterFormat{};
+            if (useBizUdGothic)
+            {
+                characterFormat.cbSize = sizeof(characterFormat);
+                characterFormat.dwMask = CFM_FACE | CFM_SIZE;
+                characterFormat.yHeight = 12 * 20;
+                wcscpy_s(characterFormat.szFaceName, L"BIZ UDゴシック");
+                SendMessageW(state->edit, EM_SETCHARFORMAT, SCF_DEFAULT,
+                    reinterpret_cast<LPARAM>(&characterFormat));
+            }
             SetWindowTextW(state->edit, FormulaToText(state->originalFormula).c_str());
+            if (useBizUdGothic)
+            {
+                SendMessageW(state->edit, EM_SETCHARFORMAT, SCF_ALL,
+                    reinterpret_cast<LPARAM>(&characterFormat));
+            }
             const int textLength = GetWindowTextLengthW(state->edit);
             SendMessageW(state->edit, EM_SETSEL, static_cast<WPARAM>(textLength), static_cast<LPARAM>(textLength));
             LayoutControls(window, state);
