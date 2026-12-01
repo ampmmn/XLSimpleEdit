@@ -31,6 +31,8 @@ XLSimpleEdit is a small Windows utility for editing the formula or value of the 
    | Esc | Cancel without writing changes |
    | Close button (×) | Cancel without writing changes |
 
+Launch `XLSimpleEdit.exe --demote` to restart under the desktop shell's normal user token when the current process is running with administrator privileges.
+
 The editor connects through COM's Running Object Table using `GetActiveObject`. When multiple Excel instances are running, the instance returned by COM is used.
 
 ## Build

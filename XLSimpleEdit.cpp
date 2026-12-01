@@ -2,11 +2,216 @@
 #include "XLSimpleEdit.h"
 
 #include <oleauto.h>
+#include <shellapi.h>
 #include <string>
 #include <vector>
 
+#pragma comment(lib, "Shell32.lib")
+
 namespace
 {
+    void ShowError(HWND owner, const wchar_t* message);
+
+    class DemotedProcessToken
+    {
+    public:
+        ~DemotedProcessToken()
+        {
+            if (m_primaryToken != nullptr)
+            {
+                CloseHandle(m_primaryToken);
+            }
+            if (m_shellProcessToken != nullptr)
+            {
+                CloseHandle(m_shellProcessToken);
+            }
+            if (m_shellProcess != nullptr)
+            {
+                CloseHandle(m_shellProcess);
+            }
+        }
+
+        HANDLE FetchPrimaryToken()
+        {
+            if (m_primaryToken != nullptr)
+            {
+                return m_primaryToken;
+            }
+
+            HANDLE processToken = nullptr;
+            if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &processToken) == FALSE)
+            {
+                return nullptr;
+            }
+
+            TOKEN_PRIVILEGES privileges{};
+            privileges.PrivilegeCount = 1;
+            if (LookupPrivilegeValueW(nullptr, SE_INCREASE_QUOTA_NAME, &privileges.Privileges[0].Luid) == FALSE)
+            {
+                CloseHandle(processToken);
+                return nullptr;
+            }
+            privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+
+            const BOOL adjusted = AdjustTokenPrivileges(processToken, FALSE, &privileges, 0, nullptr, nullptr);
+            const DWORD adjustError = GetLastError();
+            CloseHandle(processToken);
+            if (adjusted == FALSE || adjustError != ERROR_SUCCESS)
+            {
+                return nullptr;
+            }
+
+            HWND shellWindow = GetShellWindow();
+            if (shellWindow == nullptr)
+            {
+                return nullptr;
+            }
+
+            DWORD shellProcessId = 0;
+            GetWindowThreadProcessId(shellWindow, &shellProcessId);
+            if (shellProcessId == 0)
+            {
+                return nullptr;
+            }
+
+            m_shellProcess = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, shellProcessId);
+            if (m_shellProcess == nullptr ||
+                OpenProcessToken(m_shellProcess, TOKEN_DUPLICATE, &m_shellProcessToken) == FALSE)
+            {
+                return nullptr;
+            }
+
+            const DWORD tokenRights = TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE |
+                TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID;
+            if (DuplicateTokenEx(m_shellProcessToken, tokenRights, nullptr, SecurityImpersonation,
+                TokenPrimary, &m_primaryToken) == FALSE)
+            {
+                return nullptr;
+            }
+
+            return m_primaryToken;
+        }
+
+        static bool IsRunningAsAdmin()
+        {
+            SID_IDENTIFIER_AUTHORITY authority = SECURITY_NT_AUTHORITY;
+            PSID administratorsGroup = nullptr;
+            if (AllocateAndInitializeSid(&authority, 2, SECURITY_BUILTIN_DOMAIN_RID,
+                DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &administratorsGroup) == FALSE)
+            {
+                return false;
+            }
+
+            BOOL isMember = FALSE;
+            const BOOL checked = CheckTokenMembership(nullptr, administratorsGroup, &isMember);
+            FreeSid(administratorsGroup);
+            return checked != FALSE && isMember != FALSE;
+        }
+
+    private:
+        HANDLE m_primaryToken = nullptr;
+        HANDLE m_shellProcess = nullptr;
+        HANDLE m_shellProcessToken = nullptr;
+    };
+
+    enum class DemotionLaunchResult
+    {
+        Continue,
+        Restarted,
+        Failed
+    };
+
+    bool HasDemoteOption()
+    {
+        int argumentCount = 0;
+        LPWSTR* arguments = CommandLineToArgvW(GetCommandLineW(), &argumentCount);
+        if (arguments == nullptr)
+        {
+            return false;
+        }
+
+        bool found = false;
+        for (int index = 1; index < argumentCount; ++index)
+        {
+            if (wcscmp(arguments[index], L"--demote") == 0)
+            {
+                found = true;
+                break;
+            }
+        }
+        LocalFree(arguments);
+        return found;
+    }
+
+    DemotionLaunchResult RestartAsNormalUserIfNeeded(LPCWSTR arguments)
+    {
+        if (!HasDemoteOption() || !DemotedProcessToken::IsRunningAsAdmin())
+        {
+            return DemotionLaunchResult::Continue;
+        }
+
+        std::vector<wchar_t> executablePath(32768);
+        const DWORD pathLength = GetModuleFileNameW(nullptr, executablePath.data(),
+            static_cast<DWORD>(executablePath.size()));
+        if (pathLength == 0 || pathLength >= static_cast<DWORD>(executablePath.size()))
+        {
+            ShowError(nullptr, L"実行ファイルのパスを取得できませんでした。");
+            return DemotionLaunchResult::Failed;
+        }
+        const std::wstring executablePathString(executablePath.data(), pathLength);
+
+        std::wstring commandLine = L"\"" + executablePathString + L"\"";
+        if (arguments != nullptr && arguments[0] != L'\0')
+        {
+            commandLine += L" ";
+            commandLine += arguments;
+        }
+        if (commandLine.size() >= 32767)
+        {
+            ShowError(nullptr, L"起動引数が長すぎるため、通常権限で起動できません。");
+            return DemotionLaunchResult::Failed;
+        }
+
+        DemotedProcessToken token;
+        HANDLE primaryToken = token.FetchPrimaryToken();
+        if (primaryToken == nullptr)
+        {
+            ShowError(nullptr, L"通常権限で起動するためのユーザートークンを取得できませんでした。");
+            return DemotionLaunchResult::Failed;
+        }
+
+        TOKEN_ELEVATION elevation{};
+        DWORD elevationSize = 0;
+        if (GetTokenInformation(primaryToken, TokenElevation, &elevation, sizeof(elevation), &elevationSize) == FALSE)
+        {
+            ShowError(nullptr, L"通常権限で起動するユーザートークンを確認できませんでした。");
+            return DemotionLaunchResult::Failed;
+        }
+        if (elevation.TokenIsElevated != 0)
+        {
+            ShowError(nullptr, L"デスクトップシェルも管理者権限で動作しているため、通常権限で起動できません。");
+            return DemotionLaunchResult::Failed;
+        }
+
+        std::vector<wchar_t> mutableCommandLine(commandLine.begin(), commandLine.end());
+        mutableCommandLine.push_back(L'\0');
+
+        STARTUPINFOW startupInfo{};
+        startupInfo.cb = sizeof(startupInfo);
+        PROCESS_INFORMATION processInfo{};
+        const BOOL started = CreateProcessWithTokenW(primaryToken, 0, executablePathString.c_str(),
+            mutableCommandLine.data(), 0, nullptr, nullptr, &startupInfo, &processInfo);
+        if (started == FALSE)
+        {
+            ShowError(nullptr, L"通常権限で XLSimpleEdit を起動できませんでした。");
+            return DemotionLaunchResult::Failed;
+        }
+
+        CloseHandle(processInfo.hThread);
+        CloseHandle(processInfo.hProcess);
+        return DemotionLaunchResult::Restarted;
+    }
+
     constexpr wchar_t WindowClassName[] = L"XLSimpleEditWindow";
     constexpr int EditControlId = 1001;
 
@@ -554,8 +759,17 @@ namespace
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE previousInstance, _In_ LPWSTR commandLine, _In_ int showCommand)
 {
     UNREFERENCED_PARAMETER(previousInstance);
-    UNREFERENCED_PARAMETER(commandLine);
     UNREFERENCED_PARAMETER(showCommand);
+
+    const DemotionLaunchResult demotionResult = RestartAsNormalUserIfNeeded(commandLine);
+    if (demotionResult == DemotionLaunchResult::Restarted)
+    {
+        return 0;
+    }
+    if (demotionResult == DemotionLaunchResult::Failed)
+    {
+        return 1;
+    }
 
     const HRESULT comResult = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(comResult))
